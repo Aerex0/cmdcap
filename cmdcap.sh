@@ -19,12 +19,31 @@
 #     across every terminal emulator; you may occasionally see a stray blip.
 
 : "${CMDCAP_DIR:="$HOME/.cache/cmdcap"}"
-: "${CMDCAP_LOG:="$CMDCAP_DIR/session.log"}"
 : "${CMDCAP_MAX_BLOCKS:=20}"
 : "${CMDCAP_MAX_LINES:=20000}"
 
+# One log per shell. A shared log meant two open terminals interleaved their
+# output and `cmdcap` in one could hand you the other one's command.
+# CMDCAP_LOG is deliberately not exported, so a nested shell gets its own.
+: "${CMDCAP_LOG:="$CMDCAP_DIR/session-$$.log"}"
+
 mkdir -p "$CMDCAP_DIR" 2>/dev/null
 touch "$CMDCAP_LOG" 2>/dev/null
+
+# Remove logs left behind by shells that have since exited.
+_cmdcap_prune() {
+    [ -n "$ZSH_VERSION" ] && setopt localoptions nullglob
+    local f pid
+    for f in "$CMDCAP_DIR"/session-*.log; do
+        [ -e "$f" ] || continue
+        pid=${f##*/session-}
+        pid=${pid%.log}
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        [ "$pid" = "$$" ] && continue
+        kill -0 "$pid" 2>/dev/null || rm -f "$f"
+    done
+}
+_cmdcap_prune
 
 # ---------------------------------------------------------------------------
 # Clipboard auto-detect
@@ -58,9 +77,13 @@ _cmdcap_clipboard_copy() {
 # write, so the end-of-command marker could land in the log *before* the
 # command's own output. Funneling everything through one fd guarantees the
 # order on disk matches the order things actually happened.
-if [ -z "$CMDCAP_TEE_ACTIVE" ]; then
+#
+# The "already set up" flag is a plain shell variable, not exported: an
+# exported flag leaked into anything started from this shell (tmux, an IDE,
+# a new terminal window) and those shells then silently skipped capture.
+if [ -z "${_cmdcap_tee_active:-}" ]; then
     exec > >(tee -a "$CMDCAP_LOG") 2>&1
-    export CMDCAP_TEE_ACTIVE=1
+    _cmdcap_tee_active=1
 fi
 
 _cmdcap_id=${_cmdcap_id:-0}

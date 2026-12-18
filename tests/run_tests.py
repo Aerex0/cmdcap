@@ -258,7 +258,7 @@ def test_separate_shells_dont_mix(new):
 
 def test_tee_flag_not_exported(new):
     s = new()
-    eq(s.run("env | grep -ci tee_active"), "0\n")
+    eq(s.run("env | grep -ci tee_active").strip(), "0")
 
 
 def test_rotation_keeps_capturing(new):
