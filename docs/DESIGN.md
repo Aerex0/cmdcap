@@ -47,8 +47,9 @@ meant to be called directly).
 ### Capture mechanism
 Two things are needed per command: the command text, and its output.
 
-- **Command text**: captured via bash's `DEBUG` trap (fires with
-  `$BASH_COMMAND` before each command) or zsh's `preexec` hook.
+- **Command text**: zsh's `preexec` hook hands over the whole command line.
+  bash has no real preexec, so it's built from two pieces — see "bash:
+  one capture per command line" below.
 - **Output**: the whole session's stdout+stderr is duplicated to a log file
   with `exec > >(tee -a "$CMDCAP_LOG") 2>&1` once, at shell startup — this
   keeps everything appearing normally in the terminal *and* appends a copy
@@ -82,6 +83,62 @@ scrollback, so in practice the markers are near-invisible, at the cost of
 an occasional title-bar flicker. This isn't a universal guarantee across
 every terminal emulator — it's a pragmatic tradeoff, not a protocol.
 
+Markers don't end with a newline. An earlier version printed one, which
+put a visible blank line before and after every command's output. Since
+a marker can now sit in the middle of a line (e.g. right after output
+that didn't end in a newline, like `printf foo`), the log is parsed with a
+small awk program that scans for markers anywhere in a line and treats
+everything between a START and its matching END as the output, byte for
+byte. It only recognizes markers with their `ESC ] 0 ;` prefix, so output
+that merely contains the text `CMDCAP_START;` (`cat cmdcap.sh`, say) isn't
+mistaken for one. The command text inside a START marker has backslashes
+and newlines escaped (and ESC/BEL dropped) so multi-line commands survive.
+
+### bash: one capture per command line
+bash's `DEBUG` trap fires before every *simple command*, not once per
+line you type. The first version used it directly with `$BASH_COMMAND`,
+which meant `npm test && echo done` was recorded as two separate commands
+(and `cmdcap` copied only `echo done`), pipelines got split, and every
+other function in `PROMPT_COMMAND` (direnv, prompt themes) was recorded as
+a "command" too — so `cmdcap` often copied a prompt hook.
+
+Now:
+- `PS0` (bash 4.4+), which bash expands exactly once after you press Enter
+  and before the line runs, sets a flag. It does that with no command
+  substitution, using an array-subscript side effect:
+  `${_cmdcap_ps0[_cmdcap_armed=1]-}` expands to nothing but evaluates the
+  assignment. Empty lines don't expand `PS0`, so they don't arm it.
+- The `DEBUG` trap only acts on the first command after the flag is set,
+  and clears it. `PROMPT_COMMAND` runs later, unarmed, so its hooks are
+  never recorded.
+- The text comes from `history 1`, which holds the whole line as typed.
+  If the history number didn't move (`HISTCONTROL=ignorespace`, history
+  turned off), it falls back to `$BASH_COMMAND`.
+- Before bash 4.4 there's no `PS0`; the flag is set at the end of
+  cmdcap's prompt hook instead, which is less exact (hooks after it in
+  `PROMPT_COMMAND` can still get recorded).
+
+Sharing the `DEBUG` trap: if bash-preexec is loaded (atuin, among others,
+uses it), cmdcap adds itself to bash-preexec's `preexec_functions` /
+`precmd_functions` instead of touching the trap. Otherwise an existing
+`DEBUG` trap is kept and run after cmdcap's. One quirk: in a sourced file,
+bash hides the current `DEBUG` trap (`trap -p DEBUG` prints nothing), so
+cmdcap can't read it while `.bashrc` is sourcing it. The trap is
+installed instead by a one-time step at the start of `PROMPT_COMMAND`
+(which runs at the top level, where the trap is visible); that step then
+removes itself.
+
+### One log per shell
+Each shell writes its own `session-<pid>.log`. With one shared log, two
+open terminals interleaved their output in the same file, both counted
+commands from 1, and `cmdcap` in one could copy the other's command. Logs
+of shells that have exited are cleaned up when a new shell starts.
+
+The "tee is already set up" flag is a plain, unexported shell variable.
+It used to be an exported environment variable, which leaked into
+everything started from a cmdcap shell — a tmux server, an IDE's terminal,
+a new terminal window — and those shells then skipped capture entirely.
+
 ### Rolling history / rotation
 Every `precmd`/`PROMPT_COMMAND` tick checks the log's line count; once it
 exceeds a threshold, it rotates by **truncating and rewriting the same
@@ -98,8 +155,8 @@ the problem because `tee`'s already-open, append-mode descriptor just
 continues writing at the new, smaller end-of-file.
 
 ### File layout
-- `~/.cache/cmdcap/session.log` — the rolling log (commands + output +
-  markers).
+- `~/.cache/cmdcap/session-<pid>.log` — one rolling log per shell
+  (commands + output + markers).
 - `cmdcap.sh` — the one file you source; sets everything up (idempotent,
   safe to source more than once).
 
@@ -115,34 +172,36 @@ continues writing at the new, smaller end-of-file.
 - OSC-wrapped markers are near-invisible on most terminals but not
   guaranteed invisible on every one; an occasional stray blip or title-bar
   flicker is possible.
-- Commands containing literal newlines or the literal marker substrings
-  could confuse the slicer (very unlikely in practice).
-- ANSI color codes end up in the captured output verbatim — fine for
-  pasting into most AI chat boxes, but worth stripping with `sed` in a
-  future version if it's noisy.
+- Since stdout is a pipe, programs that check `isatty` usually turn off
+  color, and some buffer their output until they exit.
+- In zsh the prompt is drawn straight to the terminal rather than through
+  `tee`, so very occasionally a command's last output could appear after
+  the next prompt.
+- ANSI color codes are stripped from copied output by default
+  (`CMDCAP_KEEP_ANSI=1` keeps them). Carriage-return-based progress bars
+  still come through as raw frames.
 - Only covers interactive shells that source `cmdcap.sh`; doesn't capture
   commands run inside non-interactive scripts, or a nested shell unless it
   also sources the file (safe to source multiple times — guarded by env
   var checks).
 
-## Testing performed
-All of the following were verified against a real pty-driven interactive
-bash session (not just unit-style calls), since the bugs above only
-surfaced under genuine terminal timing:
-- Basic capture + `cmdcap` / `cmdcap 2` / `cmdcap 3` returning the correct
-  command and output.
-- `cmdcap list` and `cmdcap help`.
-- Unknown-subcommand error path.
-- The output-ordering race described above — reproduced, fixed, and
-  re-verified clean across 5 repeated runs.
-- The `mv`-based rotation bug described above — reproduced, fixed, and
-  re-verified across 12 rotations.
-- Log rotation keeping exactly the last `CMDCAP_MAX_BLOCKS` commands.
+## Testing
+`tests/run_tests.py` drives real interactive bash and zsh sessions through
+a pty (no rc files, a fake `xclip` on `PATH`) and checks what lands on the
+"clipboard". It covers: basic and older-command capture; pipelines, `&&`
+chains and compound commands as one capture; output without a trailing
+newline; commands with no output; marker-like text in output; ANSI
+stripping; `cmdcap list` numbering; asking for more commands than exist;
+empty lines and `cmdcap` itself not being recorded; no blank lines on
+screen; two shells not mixing; the tee flag not being exported; rotation;
+other `PROMPT_COMMAND` entries; an existing `DEBUG` trap being kept;
+`HISTCONTROL=ignorespace`; sourcing twice; `set -u`; and starship loaded
+before or after cmdcap. bash-preexec tests run when
+`CMDCAP_TEST_BASH_PREEXEC` points at a copy of it.
 
-Not yet tested: zsh (no zsh available in the dev sandbox used to build
-this); macOS clipboard path (`pbcopy`); WSL path (`clip.exe`). These should
-work from code inspection (same hook points via `add-zsh-hook`, same
-`command -v` detection pattern) but haven't been run end-to-end.
+Run on Linux with bash 5.3 and zsh, and with awk in strict POSIX mode
+(`gawk --posix`) as a stand-in for non-GNU awks. Not yet run: macOS
+(`pbcopy`, BSD awk), WSL (`clip.exe`), and bash older than 4.4.
 
 ## Installation
 Add one line to `~/.bashrc` (or `~/.zshrc`):
