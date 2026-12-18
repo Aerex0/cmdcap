@@ -18,6 +18,13 @@
 #     swallow them instead of printing them, but this isn't 100% universal
 #     across every terminal emulator; you may occasionally see a stray blip.
 
+# Only interactive shells. In a script there's no prompt to hook, and
+# redirecting the script's output through tee would just get in the way.
+case $- in
+    *i*) ;;
+    *) return 0 2>/dev/null || exit 0 ;;
+esac
+
 : "${CMDCAP_DIR:="$HOME/.cache/cmdcap"}"
 : "${CMDCAP_MAX_BLOCKS:=20}"
 : "${CMDCAP_MAX_LINES:=20000}"
