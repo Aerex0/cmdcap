@@ -25,7 +25,7 @@ PROMPT_SP_RE = re.compile(rb"%? *\r \r")  # zsh's "missing newline" marker
 
 
 class Shell:
-    def __init__(self, shell, tmp, rc="", env=None):
+    def __init__(self, shell, tmp, rc="", env=None, after=""):
         self.shell = shell
         self.tmp = tmp
         self.clip = os.path.join(tmp, "clip")
@@ -64,6 +64,9 @@ class Shell:
             if line.strip():
                 self.run(line)
         self.run("source '%s/cmdcap.sh'" % ROOT)
+        for line in after.splitlines():
+            if line.strip():
+                self.run(line)
 
     def _read(self, timeout):
         r, _, _ = select.select([self.fd], [], [], timeout)
@@ -275,7 +278,8 @@ def test_bash_other_prompt_command_entries(new):
     s.run("PROMPT_COMMAND+='; other_hook'")
     s.run("echo real")
     eq(s.copy()[0], "$ echo real\nreal\n")
-    if "other_hook" in s.run("cmdcap list"):
+    listed = [l.split(None, 1)[-1] for l in s.run("cmdcap list").splitlines()]
+    if "other_hook" in listed:
         raise AssertionError("PROMPT_COMMAND entry was captured as a command")
 test_bash_other_prompt_command_entries.only = "bash"
 
@@ -299,6 +303,85 @@ def test_bash_ignorespace(new):
 test_bash_ignorespace.only = "bash"
 
 
+def test_sourcing_twice_is_harmless(new):
+    s = new()
+    s.run("source '%s/cmdcap.sh'" % ROOT)
+    s.run("echo once")
+    eq(s.copy()[0], "$ echo once\nonce\n")
+    eq(s.copy("2")[0] is None or "source" in s.copy("2")[0], True)
+
+
+def test_nounset_shell(new):
+    s = new(rc="set -u")
+    out = s.run("echo ok")
+    eq(out, "ok\n")
+    eq(s.copy()[0], "$ echo ok\nok\n")
+
+
+def test_bash_prompt_command_cleaned_up(new):
+    s = new()
+    s.run("true")
+    eq(s.run("echo \"$PROMPT_COMMAND\""), "_cmdcap_precmd\n")
+test_bash_prompt_command_cleaned_up.only = "bash"
+
+
+# --- optional: other tools that hook the same places -----------------------
+# Set CMDCAP_TEST_BASH_PREEXEC=/path/to/bash-preexec.sh to run those tests.
+
+def _check_hooked(s):
+    s.run("printf 'a\\nb\\n' | grep b")
+    s.run("echo done")
+    eq(s.copy("2")[0], "$ printf 'a\\nb\\n' | grep b\nb\n")
+    eq(s.copy()[0], "$ echo done\ndone\n")
+    listed = [l.split(None, 1)[-1] for l in s.run("cmdcap list").splitlines()]
+    eq(listed[-2:], ["printf 'a\\nb\\n' | grep b", "echo done"])
+    for l in listed:
+        if l.startswith(("starship", "__bp", "_cmdcap")):
+            raise AssertionError("hook function captured as a command: %r" % l)
+
+
+def _starship(new, first):
+    if not shutil.which("starship"):
+        raise Skip("starship not installed")
+    cfg = os.path.join(tempfile.mkdtemp(prefix="cmdcap-starship-"), "starship.toml")
+    with open(cfg, "w") as f:
+        f.write('add_newline = false\nformat = "@@READY@@ "\n')
+    init = 'eval "$(starship init bash --print-full-init)"'
+    return new(rc=init if first else "", env={"STARSHIP_CONFIG": cfg}, after="" if first else init)
+
+
+def test_bash_starship_before(new):
+    _check_hooked(_starship(new, True))
+test_bash_starship_before.only = "bash"
+
+
+def test_bash_starship_after(new):
+    _check_hooked(_starship(new, False))
+test_bash_starship_after.only = "bash"
+
+
+def _bash_preexec(new, first):
+    path = os.environ.get("CMDCAP_TEST_BASH_PREEXEC")
+    if not path:
+        raise Skip("CMDCAP_TEST_BASH_PREEXEC not set")
+    line = "source '%s'" % path
+    return new(rc=line if first else "", after="" if first else line)
+
+
+def test_bash_preexec_before(new):
+    _check_hooked(_bash_preexec(new, True))
+test_bash_preexec_before.only = "bash"
+
+
+def test_bash_preexec_after(new):
+    _check_hooked(_bash_preexec(new, False))
+test_bash_preexec_after.only = "bash"
+
+
+class Skip(Exception):
+    pass
+
+
 def main():
     shells = sys.argv[1:] or ["bash", "zsh"]
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_")]
@@ -315,14 +398,17 @@ def main():
             tmp = tempfile.mkdtemp(prefix="cmdcap-test-")
             shells_open = []
 
-            def new(rc="", env=None):
-                s = Shell(sh, tmp, rc=rc, env=env)
+            def new(rc="", env=None, after=""):
+                s = Shell(sh, tmp, rc=rc, env=env, after=after)
                 shells_open.append(s)
                 return s
 
             try:
                 fn(new)
                 print("ok    %s %s" % (sh, name))
+            except Skip as e:
+                total -= 1
+                print("skip  %s %s (%s)" % (sh, name, e))
             except Exception:
                 failed += 1
                 print("FAIL  %s %s" % (sh, name))

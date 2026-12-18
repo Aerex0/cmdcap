@@ -32,7 +32,7 @@ touch "$CMDCAP_LOG" 2>/dev/null
 
 # Remove logs left behind by shells that have since exited.
 _cmdcap_prune() {
-    [ -n "$ZSH_VERSION" ] && setopt localoptions nullglob
+    [ -n "${ZSH_VERSION:-}" ] && setopt localoptions nullglob
     local f pid
     for f in "$CMDCAP_DIR"/session-*.log; do
         [ -e "$f" ] || continue
@@ -49,7 +49,7 @@ _cmdcap_prune
 # Clipboard auto-detect
 # ---------------------------------------------------------------------------
 _cmdcap_clipboard_copy() {
-    if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null 2>&1; then
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
         wl-copy
     elif command -v xclip >/dev/null 2>&1; then
         xclip -selection clipboard
@@ -129,17 +129,9 @@ _cmdcap_start() {
     _cmdcap_mark "CMDCAP_START;${_cmdcap_id};${REPLY}"
 }
 
-_cmdcap_preexec() {
-    case "$1" in
-        # bash's DEBUG trap also fires when it runs $PROMPT_COMMAND itself —
-        # this is that spurious self-trigger, not a real user command.
-        _cmdcap_precmd) return ;;
-    esac
-    _cmdcap_start "$1"
-}
-
 _cmdcap_precmd() {
     local ec=$?
+    _cmdcap_armed=${_cmdcap_arm_after_prompt:-0}
     if [ "$_cmdcap_open" = 1 ]; then
         _cmdcap_open=0
         _cmdcap_mark "CMDCAP_END;${_cmdcap_id};${ec}"
@@ -173,17 +165,104 @@ _cmdcap_rotate() {
 # ---------------------------------------------------------------------------
 # Hook into bash or zsh
 # ---------------------------------------------------------------------------
-if [ -n "$BASH_VERSION" ]; then
-    # Set up PROMPT_COMMAND *before* installing the DEBUG trap, so this
-    # setup code itself doesn't get captured as a bogus "command".
-    case "$PROMPT_COMMAND" in
-        *_cmdcap_precmd*) ;; # already installed
-        *) PROMPT_COMMAND="_cmdcap_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}" ;;
+# bash has no real "preexec". The DEBUG trap fires before *every simple
+# command* — so `a | b`, `a && b` and loop bodies each fire it, and so does
+# everything in PROMPT_COMMAND. Using it naively split pipelines into
+# separate captures and recorded other prompt hooks as commands.
+#
+# Instead, PS0 (expanded once, right after you press Enter and before the
+# line runs; bash 4.4+) arms a flag through an arithmetic side effect, and
+# the DEBUG trap only acts on the first command after that. The command text
+# comes from history, which holds the whole line as typed.
+_cmdcap_bash_debug() {
+    local ec=$?
+    if [ "${_cmdcap_armed:-0}" = 1 ]; then
+        _cmdcap_armed=0
+        if [ "$1" != _cmdcap_precmd ]; then
+            local h num line
+            h=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
+            h=${h#"${h%%[![:space:]]*}"}
+            num=${h%%[!0-9]*}
+            line=${h#"$num"}
+            line=${line#\*}
+            line=${line#"${line%%[![:space:]]*}"}
+            # If the history number didn't move, this line wasn't saved
+            # (HISTCONTROL=ignorespace, `set +o history`) and `history 1`
+            # is some older line. Keep it only if it plausibly is this one
+            # (ignoredups), otherwise fall back to $BASH_COMMAND.
+            if [ -z "$num" ] || { [ "$num" = "${_cmdcap_histnum:-}" ] && case "$line" in *"$1"*) false ;; *) true ;; esac; }; then
+                line=$1
+            fi
+            _cmdcap_histnum=$num
+            _cmdcap_start "$line"
+        fi
+    fi
+    return $ec
+}
+
+# $1 is the output of `trap -p DEBUG`, taken at the top level. Keeps any
+# existing DEBUG trap, running it after ours with $? preserved.
+_cmdcap_install_trap() {
+    PROMPT_COMMAND=${PROMPT_COMMAND/'; _cmdcap_install_trap "$(trap -p DEBUG)"'/}
+    local prev=
+    case "$1" in
+        *_cmdcap_bash_debug*) return ;;  # already ours
+        trap\ *)
+            eval "_cmdcap_trap_arg() { prev=\$2; }; _cmdcap_trap_arg ${1#trap }"
+            unset -f _cmdcap_trap_arg
+            ;;
     esac
-    trap '_cmdcap_preexec "$BASH_COMMAND"' DEBUG
-elif [ -n "$ZSH_VERSION" ]; then
+    trap "_cmdcap_bash_debug \"\$BASH_COMMAND\"${prev:+; $prev}" DEBUG
+}
+
+if [ -n "${BASH_VERSION:-}" ]; then
+    _cmdcap_histnum=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
+    _cmdcap_histnum=${_cmdcap_histnum#"${_cmdcap_histnum%%[![:space:]]*}"}
+    _cmdcap_histnum=${_cmdcap_histnum%%[!0-9]*}
+
+    if [ -n "${bash_preexec_imported:-}${__bp_imported:-}" ]; then
+        # bash-preexec (used by atuin, starship, ...) owns the DEBUG trap;
+        # plug into its hook arrays instead of fighting over it.
+        case " ${preexec_functions[*]} " in
+            *" _cmdcap_start "*) ;;
+            *) preexec_functions+=(_cmdcap_start) ;;
+        esac
+        case " ${precmd_functions[*]} " in
+            *" _cmdcap_precmd "*) ;;
+            *) precmd_functions=(_cmdcap_precmd "${precmd_functions[@]}") ;;
+        esac
+    else
+        case "${PROMPT_COMMAND:-}" in
+            *_cmdcap_precmd*) ;; # already installed
+            *) PROMPT_COMMAND="_cmdcap_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}" ;;
+        esac
+
+        if [ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }; then
+            case "${PS0:-}" in
+                *_cmdcap_armed*) ;;
+                *) PS0='${_cmdcap_ps0[_cmdcap_armed=1]-}'"${PS0:-}" ;;
+            esac
+        else
+            # No PS0 before bash 4.4: arm at the end of our prompt hook
+            # instead. Hooks that run after ours in PROMPT_COMMAND may get
+            # recorded as commands there.
+            _cmdcap_arm_after_prompt=1
+            _cmdcap_armed=1
+        fi
+
+        # The DEBUG trap itself is installed at the first prompt rather than
+        # here: inside a sourced file bash hides the current DEBUG trap
+        # (`trap -p DEBUG` prints nothing), so we couldn't see - and would
+        # silently clobber - one that was already set. PROMPT_COMMAND runs at
+        # the top level, where it's visible. The step removes itself after.
+        case "$PROMPT_COMMAND" in
+            *_cmdcap_install_trap*) ;;
+            *) PROMPT_COMMAND=${PROMPT_COMMAND/_cmdcap_precmd/_cmdcap_precmd; _cmdcap_install_trap \"\$(trap -p DEBUG)\"} ;;
+        esac
+    fi
+elif [ -n "${ZSH_VERSION:-}" ]; then
     autoload -Uz add-zsh-hook
-    add-zsh-hook preexec _cmdcap_preexec
+    add-zsh-hook preexec _cmdcap_start
     add-zsh-hook precmd _cmdcap_precmd
 fi
 
@@ -284,7 +363,7 @@ _cmdcap_copy() {
     n="${n#-}"
     case "$n" in
         ''|*[!0-9]*|0)
-            echo "cmdcap: '$1' isn't a valid command number (try 'cmdcap list')." >&2
+            echo "cmdcap: '${1:-}' isn't a valid command number (try 'cmdcap list')." >&2
             return 1 ;;
     esac
 
@@ -331,8 +410,8 @@ EOF
 }
 
 cmdcap() {
-    case "$1" in
-        ''|[0-9]*) _cmdcap_copy "$1" ;;
+    case "${1:-}" in
+        ''|[0-9]*) _cmdcap_copy "${1:-}" ;;
         list) shift; _cmdcap_list "$@" ;;
         help|-h|--help) _cmdcap_help ;;
         *) echo "cmdcap: unknown argument '$1' (try 'cmdcap help')" >&2; return 1 ;;
