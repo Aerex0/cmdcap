@@ -8,6 +8,7 @@
 #   cmdcap              copy the most recent command + its output
 #   cmdcap 2            copy the 2nd most recent command + its output
 #   cmdcap list [N]      list the last N captured commands (default 10)
+#   cmdcap doctor       show what was detected (shell, log, clipboard)
 #   cmdcap help         show usage
 #
 # Known limitations (see docs/DESIGN.md for the full reasoning):
@@ -25,22 +26,54 @@
 # ---------------------------------------------------------------------------
 # Clipboard auto-detect
 # ---------------------------------------------------------------------------
-_cmdcap_clipboard_copy() {
-    if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
-        wl-copy
-    elif command -v xclip >/dev/null 2>&1; then
-        xclip -selection clipboard
-    elif command -v xsel >/dev/null 2>&1; then
-        xsel --clipboard --input
-    elif command -v pbcopy >/dev/null 2>&1; then
-        pbcopy
-    elif command -v clip.exe >/dev/null 2>&1; then
-        clip.exe
-    else
-        cat
-        echo "cmdcap: no clipboard tool found (install xclip, xsel, or wl-clipboard); printed above instead." >&2
-        return 1
+_cmdcap_have() { command -v "$1" >/dev/null 2>&1; }
+
+# Pick how to reach the clipboard on this machine. Prints one word.
+_cmdcap_clipboard_method() {
+    if [ -n "${CMDCAP_CLIPBOARD:-}" ]; then echo custom; return; fi
+    local ssh=
+    [ -n "${SSH_TTY:-}${SSH_CONNECTION:-}" ] && ssh=1
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && _cmdcap_have wl-copy; then echo wl-copy
+    elif [ -n "${DISPLAY:-}" ] && _cmdcap_have xclip; then echo xclip
+    elif [ -n "${DISPLAY:-}" ] && _cmdcap_have xsel; then echo xsel
+    elif [ -z "$ssh" ] && _cmdcap_have pbcopy; then echo pbcopy
+    elif _cmdcap_have clip.exe; then echo clip.exe
+    elif _cmdcap_have termux-clipboard-set; then echo termux
+    elif [ -n "${TMUX:-}" ] && _cmdcap_have tmux; then echo tmux
+    elif _cmdcap_have base64 && { : > /dev/tty; } 2>/dev/null; then echo osc52
+    else echo none
     fi
+}
+
+# OSC 52 asks the terminal itself to set the clipboard, so it works over
+# SSH and with no clipboard tool installed. Most modern terminals support
+# it (kitty, WezTerm, Alacritty, foot, iTerm2, Windows Terminal, ...);
+# some cap the size at around 100 KB.
+_cmdcap_osc52() {
+    local data
+    data=$(base64 | tr -d '\r\n')
+    if [ -n "${STY:-}" ]; then
+        # GNU screen: pass it through to the outer terminal
+        printf '\033P\033]52;c;%s\007\033\\' "$data" > /dev/tty
+    else
+        printf '\033]52;c;%s\007' "$data" > /dev/tty
+    fi
+}
+
+_cmdcap_clipboard_copy() {
+    case "$1" in
+        custom) sh -c "$CMDCAP_CLIPBOARD" ;;
+        wl-copy) wl-copy ;;
+        xclip) xclip -selection clipboard ;;
+        xsel) xsel --clipboard --input ;;
+        pbcopy) pbcopy ;;
+        clip.exe) clip.exe ;;
+        termux) termux-clipboard-set ;;
+        # -w also hands it to the outer terminal's clipboard (tmux 3.2+)
+        tmux) tmux load-buffer -w - 2>/dev/null || tmux load-buffer - ;;
+        osc52) _cmdcap_osc52 ;;
+        *) return 1 ;;
+    esac
 }
 
 # Remove logs left behind by shells that have since exited.
@@ -172,6 +205,8 @@ END {
         sub("\n$", "", o)
         print "$ " decode(cmd[i])
         if (o != "") print o
+    } else if (mode == "count") {
+        print nb
     } else if (mode == "list") {
         first = nb - n + 1
         if (first < 1) first = 1
@@ -206,10 +241,19 @@ _cmdcap_copy() {
         return 1
     fi
 
-    local cmd=${content%%$'\n'*}
+    local cmd=${content%%$'\n'*} method
     cmd=${cmd#\$ }
-    printf '%s\n' "$content" | _cmdcap_clipboard_copy || return
-    echo "cmdcap: copied command #$n (\"$cmd\") and its output to clipboard." >&2
+    method=$(_cmdcap_clipboard_method)
+    if [ "$method" = none ] || ! printf '%s\n' "$content" | _cmdcap_clipboard_copy "$method"; then
+        printf '%s\n' "$content"
+        echo "cmdcap: couldn't reach a clipboard ($method); printed it above instead. Run 'cmdcap doctor' for details." >&2
+        return 1
+    fi
+    case "$method" in
+        osc52) echo "cmdcap: sent command #$n (\"$cmd\") to your terminal's clipboard (OSC 52)." >&2 ;;
+        tmux) echo "cmdcap: copied command #$n (\"$cmd\") to the tmux buffer and clipboard." >&2 ;;
+        *) echo "cmdcap: copied command #$n (\"$cmd\") and its output to clipboard." >&2 ;;
+    esac
 }
 
 _cmdcap_list() {
@@ -224,6 +268,32 @@ _cmdcap_list() {
     printf '%s\n' "$out"
 }
 
+_cmdcap_doctor() {
+    local shell=${CMDCAP_SHELL:-}
+    [ -z "$shell" ] && [ -n "${ZSH_VERSION:-}" ] && shell="zsh $ZSH_VERSION"
+    [ -z "$shell" ] && [ -n "${BASH_VERSION:-}" ] && shell="bash $BASH_VERSION"
+    local method hint=
+    method=$(_cmdcap_clipboard_method)
+    case "$method" in
+        none)
+            hint="nothing usable found"
+            if [ -n "${WAYLAND_DISPLAY:-}" ]; then hint="$hint - install wl-clipboard"
+            elif [ -n "${DISPLAY:-}" ]; then hint="$hint - install xclip or xsel"
+            fi ;;
+        osc52) hint="terminal escape sequence; needs a terminal with OSC 52 support" ;;
+        custom) hint="CMDCAP_CLIPBOARD=$CMDCAP_CLIPBOARD" ;;
+    esac
+    echo "shell:      $shell"
+    echo "log:        ${CMDCAP_LOG:-(not set)}"
+    if [ -n "${CMDCAP_LOG:-}" ] && [ -f "$CMDCAP_LOG" ]; then
+        echo "captured:   $(awk -v mode=count "$_cmdcap_awk" "$CMDCAP_LOG" 2>/dev/null) command(s), $(wc -l < "$CMDCAP_LOG" | tr -d ' ') log lines (limit $CMDCAP_MAX_LINES)"
+    fi
+    echo "clipboard:  $method${hint:+ ($hint)}"
+    [ -n "${SSH_TTY:-}${SSH_CONNECTION:-}" ] && echo "ssh:        yes"
+    [ -n "${TMUX:-}" ] && echo "tmux:       yes"
+    return 0
+}
+
 _cmdcap_help() {
     cat <<'EOF'
 cmdcap — capture your last N shell commands + their output, copy to clipboard
@@ -232,6 +302,7 @@ Usage:
   cmdcap              Copy the most recent command + its output
   cmdcap N             Copy the Nth most recent command + its output
   cmdcap list [N]      List the last N captured commands (default 10)
+  cmdcap doctor        Show what cmdcap detected (shell, log, clipboard)
   cmdcap help          Show this message
 EOF
 }
@@ -240,6 +311,7 @@ cmdcap() {
     case "${1:-}" in
         ''|[0-9]*) _cmdcap_copy "${1:-}" ;;
         list) shift; _cmdcap_list "$@" ;;
+        doctor) _cmdcap_doctor ;;
         help|-h|--help) _cmdcap_help ;;
         *) echo "cmdcap: unknown argument '$1' (try 'cmdcap help')" >&2; return 1 ;;
     esac

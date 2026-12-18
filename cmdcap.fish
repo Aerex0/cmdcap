@@ -26,7 +26,7 @@ set -g __cmdcap_fish (realpath (status filename) 2>/dev/null; or status filename
 set -g __cmdcap_sh (dirname $__cmdcap_fish)/cmdcap.sh
 
 function __cmdcap_run --description 'run cmdcap.sh with this shell'"'"'s settings'
-    env CMDCAP_LOG=$CMDCAP_LOG CMDCAP_DIR=$CMDCAP_DIR \
+    env CMDCAP_LOG=$CMDCAP_LOG CMDCAP_DIR=$CMDCAP_DIR CMDCAP_SHELL="fish $version" \
         CMDCAP_MAX_LINES=$CMDCAP_MAX_LINES CMDCAP_MAX_BLOCKS=$CMDCAP_MAX_BLOCKS \
         bash $__cmdcap_sh $argv
 end

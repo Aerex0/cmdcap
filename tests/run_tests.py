@@ -49,6 +49,7 @@ class Shell:
             "DISPLAY": ":0",
         }
         e.update(env or {})
+        e = {k: v for k, v in e.items() if v is not None}
         argv = {
             "bash": ["bash", "--norc", "--noprofile", "-i"],
             "zsh": ["zsh", "-f", "-i"],
@@ -404,6 +405,43 @@ def test_fish_exit_closes_session(new):
         s._read(0.1)
     raise AssertionError("outer shell still running after exit")
 test_fish_exit_closes_session.only = "fish"
+
+
+def test_custom_clipboard_command(new):
+    s = new(env={"CMDCAP_CLIPBOARD": 'tr a-z A-Z > "$CLIP_OUT"'})
+    s.run("echo hi")
+    eq(s.copy()[0], "$ ECHO HI\nHI\n")
+
+
+def test_osc52_when_no_clipboard_tool(new):
+    import base64
+    s = new(env={"DISPLAY": None, "SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22"})
+    s.run("echo over-ssh")
+    clip, out = s.copy()
+    eq(clip, None)
+    want = base64.b64encode(b"$ echo over-ssh\nover-ssh\n")
+    if b"\x1b]52;c;" + want not in s.buf:
+        raise AssertionError("no OSC 52 sequence with the right content")
+    if "OSC 52" not in out:
+        raise AssertionError("message should say how it was copied: %r" % out)
+
+
+def test_prints_when_nothing_works(new):
+    s = new(env={"CMDCAP_CLIPBOARD": "exit 1"})
+    s.run("echo fallback")
+    clip, out = s.copy()
+    if "$ echo fallback" not in out or "printed it above" not in out:
+        raise AssertionError("expected the text printed instead: %r" % out)
+
+
+def test_doctor(new):
+    s = new()
+    out = s.run("cmdcap doctor")
+    if "clipboard:  xclip" not in out or "log:" not in out:
+        raise AssertionError(out)
+    want = {"bash": "bash", "zsh": "zsh", "fish": "fish"}[new.shell]
+    if "shell:      " + want not in out:
+        raise AssertionError(out)
 
 
 # --- optional: other tools that hook the same places -----------------------
