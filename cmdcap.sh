@@ -87,34 +87,61 @@ if [ -z "${_cmdcap_tee_active:-}" ]; then
 fi
 
 _cmdcap_id=${_cmdcap_id:-0}
-_cmdcap_skip=0
+_cmdcap_open=0
 
 # Markers are wrapped in an OSC "set title" escape (ESC ] 0 ; ... BEL).
 # Terminals overwhelmingly treat unrecognized OSC payloads as "set the
 # window title" and don't print them into the scrollback — so in practice
 # they're near-invisible, at the cost of a momentary title flicker. This
 # isn't guaranteed on every terminal emulator (see docs/DESIGN.md).
+#
+# No newline after the marker: it used to print one, which showed up as a
+# blank line before and after every command. The parser below copes with
+# markers sitting in the middle of a line.
 _cmdcap_mark() {
-    printf '\033]0;%s\007\n' "$1"
+    printf '\033]0;%s\007' "$1"
+}
+
+# Make a command line safe to put inside a marker: escape backslashes and
+# newlines (decoded again by the parser) and drop ESC/BEL, which would end
+# the escape sequence early.
+_cmdcap_encode() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\a'/}
+    s=${s//$'\e'/}
+    REPLY=$s
+}
+
+# Called with the full command line, right before it runs.
+_cmdcap_start() {
+    local cmd=$1
+    # trim leading whitespace
+    cmd=${cmd#"${cmd%%[![:space:]]*}"}
+    case "$cmd" in
+        '') return ;;
+        cmdcap|cmdcap[[:space:]]*) return ;;
+    esac
+    _cmdcap_id=$((_cmdcap_id + 1))
+    _cmdcap_open=1
+    _cmdcap_encode "$cmd"
+    _cmdcap_mark "CMDCAP_START;${_cmdcap_id};${REPLY}"
 }
 
 _cmdcap_preexec() {
-    local cmd="$1"
-    case "$cmd" in
+    case "$1" in
         # bash's DEBUG trap also fires when it runs $PROMPT_COMMAND itself —
-        # this is that spurious self-trigger, not a real user command, so
-        # bail out without touching _cmdcap_skip/_cmdcap_id.
+        # this is that spurious self-trigger, not a real user command.
         _cmdcap_precmd) return ;;
-        cmdcap|cmdcap\ *) _cmdcap_skip=1; return ;;
-        *) _cmdcap_skip=0 ;;
     esac
-    _cmdcap_id=$((_cmdcap_id + 1))
-    _cmdcap_mark "CMDCAP_START;${_cmdcap_id};${cmd}"
+    _cmdcap_start "$1"
 }
 
 _cmdcap_precmd() {
     local ec=$?
-    if [ "$_cmdcap_skip" -eq 0 ]; then
+    if [ "$_cmdcap_open" = 1 ]; then
+        _cmdcap_open=0
         _cmdcap_mark "CMDCAP_END;${_cmdcap_id};${ec}"
         _cmdcap_rotate
     fi
@@ -126,7 +153,7 @@ _cmdcap_rotate() {
     lines=$(wc -l < "$CMDCAP_LOG" 2>/dev/null || echo 0)
     if [ "$lines" -gt "$CMDCAP_MAX_LINES" ]; then
         local start
-        start=$(grep -an 'CMDCAP_START;' "$CMDCAP_LOG" | tail -n "$CMDCAP_MAX_BLOCKS" | head -1 | cut -d: -f1)
+        start=$(grep -anF "$(printf '\033')]0;CMDCAP_START;" "$CMDCAP_LOG" | tail -n "$CMDCAP_MAX_BLOCKS" | head -1 | cut -d: -f1)
         if [ -n "$start" ]; then
             # Rotate by truncating-and-rewriting the SAME inode, never by
             # `mv`-ing a replacement file into place. The `tee` pipe is a
@@ -163,56 +190,132 @@ fi
 # ---------------------------------------------------------------------------
 # Public command: cmdcap [N | list [N] | help]
 # ---------------------------------------------------------------------------
+# The log is parsed in one awk pass. Markers are only recognised with their
+# ESC ] 0 ; prefix, so output that merely contains the text "CMDCAP_START;"
+# (say, `cat cmdcap.sh`) can't be mistaken for one. A marker can sit
+# anywhere in a line; everything between a START and its END is the
+# command's output, byte for byte.
+#
+#   mode=copy  n=N  -> prints "$ <cmd>" and the output of the Nth newest
+#                      command; exits 3 (printing the count) if there are
+#                      fewer than N
+#   mode=list  n=N  -> prints the newest N commands, numbered so the number
+#                      is what you'd pass to `cmdcap N`
+_cmdcap_awk='
+function decode(s,    out, i, c) {
+    out = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" && i < length(s)) {
+            i++
+            c = substr(s, i, 1)
+            out = out (c == "n" ? "\n" : c)
+        } else {
+            out = out c
+        }
+    }
+    return out
+}
+BEGIN {
+    S = "\033]0;CMDCAP_START;"
+    E = "\033]0;CMDCAP_END;"
+    nb = 0
+    open = 0
+}
+{
+    line = $0
+    while (1) {
+        ps = index(line, S)
+        pe = index(line, E)
+        if (ps == 0 && pe == 0) break
+        if (ps && (pe == 0 || ps < pe)) { p = ps; kind = "S"; ml = length(S) }
+        else { p = pe; kind = "E"; ml = length(E) }
+
+        if (open) out[nb] = out[nb] substr(line, 1, p - 1)
+        rest = substr(line, p + ml)
+        b = index(rest, "\007")
+        if (b) { payload = substr(rest, 1, b - 1); line = substr(rest, b + 1) }
+        else { payload = rest; line = "" }
+        sc = index(payload, ";")
+        id = substr(payload, 1, sc - 1)
+        val = substr(payload, sc + 1)
+
+        if (kind == "S") {
+            nb++
+            open = 1
+            bid[nb] = id
+            cmd[nb] = val
+            out[nb] = ""
+            ec[nb] = ""
+        } else if (open && id == bid[nb]) {
+            open = 0
+            ec[nb] = val
+        }
+    }
+    if (open) out[nb] = out[nb] line "\n"
+}
+END {
+    if (mode == "copy") {
+        if (nb < n) { print nb; exit 3 }
+        i = nb - n + 1
+        o = out[i]
+        if (!keep_ansi) {
+            gsub("\033\\[[0-9;?]*[ -/]*[@-~]", "", o)
+            gsub("\033\\][^\007]*\007", "", o)
+        }
+        sub("\n$", "", o)
+        print "$ " decode(cmd[i])
+        if (o != "") print o
+    } else if (mode == "list") {
+        first = nb - n + 1
+        if (first < 1) first = 1
+        for (i = first; i <= nb; i++) {
+            c = decode(cmd[i])
+            gsub("\n", " ⏎ ", c)
+            status = (ec[i] != "" && ec[i] != "0") ? "  [exit " ec[i] "]" : ""
+            printf "%3d  %s%s\n", nb - i + 1, c, status
+        }
+    }
+}
+'
+
 _cmdcap_copy() {
     local n="${1:-1}"
     n="${n#-}"
     case "$n" in
-        ''|*[!0-9]*) n=1 ;;
+        ''|*[!0-9]*|0)
+            echo "cmdcap: '$1' isn't a valid command number (try 'cmdcap list')." >&2
+            return 1 ;;
     esac
-    [ "$n" -lt 1 ] && n=1
 
-    if [ ! -s "$CMDCAP_LOG" ]; then
-        echo "cmdcap: no captured commands yet." >&2
+    local content rc
+    content=$(awk -v mode=copy -v n="$n" -v keep_ansi="${CMDCAP_KEEP_ANSI:-0}" \
+        "$_cmdcap_awk" "$CMDCAP_LOG" 2>/dev/null)
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+        echo "cmdcap: only $content command(s) captured so far." >&2
+        return 1
+    elif [ "$rc" -ne 0 ]; then
+        echo "cmdcap: couldn't read $CMDCAP_LOG" >&2
         return 1
     fi
 
-    local target_line line_no rest id cmd end_rel end_line output
-    target_line=$(grep -an 'CMDCAP_START;' "$CMDCAP_LOG" | tail -n "$n" | head -1)
-    if [ -z "$target_line" ]; then
-        echo "cmdcap: only fewer than $n command(s) captured so far." >&2
-        return 1
-    fi
-
-    line_no="${target_line%%:*}"
-    rest="${target_line#*:}"
-    id=$(printf '%s\n' "$rest" | sed -E 's/.*CMDCAP_START;([0-9]+);.*/\1/')
-    cmd=$(printf '%s\n' "$rest" | sed -E 's/.*CMDCAP_START;[0-9]+;//' | tr -d '\007')
-
-    end_rel=$(tail -n +"$((line_no + 1))" "$CMDCAP_LOG" | grep -an "CMDCAP_END;${id};" | head -1 | cut -d: -f1)
-
-    if [ -n "$end_rel" ]; then
-        end_line=$((line_no + end_rel - 1))
-        output=$(sed -n "$((line_no + 1)),${end_line}p" "$CMDCAP_LOG")
-    else
-        output=$(tail -n +"$((line_no + 1))" "$CMDCAP_LOG")
-    fi
-
-    { printf '$ %s\n' "$cmd"; printf '%s\n' "$output"; } | _cmdcap_clipboard_copy
+    local cmd=${content%%$'\n'*}
+    cmd=${cmd#\$ }
+    printf '%s\n' "$content" | _cmdcap_clipboard_copy || return
     echo "cmdcap: copied command #$n (\"$cmd\") and its output to clipboard." >&2
 }
 
 _cmdcap_list() {
     local count="${1:-10}"
-    if [ ! -s "$CMDCAP_LOG" ]; then
+    case "$count" in ''|*[!0-9]*) count=10 ;; esac
+    local out
+    out=$(awk -v mode=list -v n="$count" "$_cmdcap_awk" "$CMDCAP_LOG" 2>/dev/null)
+    if [ -z "$out" ]; then
         echo "cmdcap: no captured commands yet." >&2
         return 1
     fi
-    grep -a 'CMDCAP_START;' "$CMDCAP_LOG" \
-        | tail -n "$count" \
-        | sed -E 's/.*CMDCAP_START;[0-9]+;//' \
-        | tr -d '\007' \
-        | nl -ba -s': ' \
-        | tac
+    printf '%s\n' "$out"
 }
 
 _cmdcap_help() {
