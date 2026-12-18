@@ -1,7 +1,7 @@
 # cmdcap — design notes
 
 ## Goal
-A shell add-on for plain bash/zsh terminals (no tmux, no iTerm2/Kitty/Warp)
+A shell add-on for plain bash/zsh/fish terminals (no tmux, no iTerm2/Kitty/Warp)
 that lets you run one command (`cmdcap`) after any terminal command and get
 the command + its full stdout/stderr on the clipboard, ready to paste into
 an AI chat. Keeps a short rolling history so older commands can be grabbed
@@ -23,7 +23,7 @@ None of these fit "plain bash/zsh terminal, no extra terminal emulator,
 automatic capture." Hence this small custom shell hook.
 
 ## Requirements
-1. Works in both bash and zsh, auto-detected at source time.
+1. Works in bash, zsh and fish.
 2. Auto-detects the right clipboard tool: `wl-copy` (Wayland), `xclip` /
    `xsel` (X11), falls back to `pbcopy` (macOS) / `clip.exe` (WSL), and
    prints to stdout with a warning if nothing is found.
@@ -139,6 +139,51 @@ It used to be an exported environment variable, which leaked into
 everything started from a cmdcap shell — a tmux server, an IDE's terminal,
 a new terminal window — and those shells then skipped capture entirely.
 
+### fish: recording through `script`
+fish can't do `exec > >(tee ...)`: it has no way to redirect its own
+output for the rest of the session. So `cmdcap.fish` does what DESIGN
+used to list as a "v2": when sourced in a fresh interactive fish, it runs
+a new fish inside `script(1)` (`script -q -f -a -c ...` on util-linux,
+`script -q -a -t 0 ...` on BSD/macOS). `script` records everything the
+terminal is sent into the log. When that session ends, the outer fish
+ends too (via `exec` — `exit` in a sourced file only stops the file). If
+`script` fails to start, the outer fish stays usable and says so.
+
+Markers are the same OSC sequences, printed from `fish_preexec` and
+`fish_postexec`; `cmdcap` and rotation call `cmdcap.sh` as a program
+(`bash cmdcap.sh list` etc., with `CMDCAP_LOG` set) so the parser and
+clipboard code exist once. Because the log is a recording of a terminal,
+the parser drops the CR before each newline, strips the extra escape
+codes fish writes (OSC ending in `ESC \`, DCS, keypad modes), and for
+lines with carriage returns keeps what a terminal would end up showing.
+
+Knowing whether a fish is the one inside `script` turned out to be the
+tricky part. The first version passed `--init-command 'set -g
+__cmdcap_wrapped 1'` to the inner fish — but fish runs `--init-command`
+*after* `config.fish`, so the inner fish loaded cmdcap from its config,
+didn't see the flag yet, and started another `script` inside itself,
+endlessly. (It was caught by a test that loads cmdcap from `config.fish`;
+sourcing it by hand at a prompt hid the problem.) Now the outer fish
+exports its own pid, and the inner fish only counts as wrapped if that pid
+is its grandparent (fish → script → outer fish); the variable is then
+dropped so it isn't inherited. A depth counter refuses to nest more than
+four sessions as a backstop.
+
+Upside: commands in fish run on a real terminal, so the TUI and color
+problems of the `tee` approach don't apply there.
+
+### Picking a clipboard
+The first version took the first tool on `PATH`, so e.g. `xclip` was used
+with no X display and failed. Now each tool is used only where it can
+work: `wl-copy` with `WAYLAND_DISPLAY`, `xclip`/`xsel` with `DISPLAY`,
+`pbcopy` unless in an SSH session (it would fill the remote Mac's
+clipboard), then `clip.exe`, Termux, tmux's buffer (`load-buffer -w`
+forwards to the outer terminal), and finally OSC 52 — an escape sequence
+written to `/dev/tty` that asks the terminal emulator to set its own
+clipboard, which is what makes SSH sessions work. `CMDCAP_CLIPBOARD`
+overrides all of it. If the chosen method fails, the text is printed so
+it's not lost, and `cmdcap doctor` shows what was detected.
+
 ### Rolling history / rotation
 Every `precmd`/`PROMPT_COMMAND` tick checks the log's line count; once it
 exceeds a threshold, it rotates by **truncating and rewriting the same
@@ -157,11 +202,16 @@ continues writing at the new, smaller end-of-file.
 ### File layout
 - `~/.cache/cmdcap/session-<pid>.log` — one rolling log per shell
   (commands + output + markers).
-- `cmdcap.sh` — the one file you source; sets everything up (idempotent,
-  safe to source more than once).
+- `cmdcap.sh` — the file bash/zsh source; sets everything up (idempotent,
+  safe to source more than once). Also runnable as a program, which is
+  how fish uses it.
+- `cmdcap.fish` — the file fish sources.
+- `install.sh` — finds the login shell (via `getent`/`dscl`, since `$SHELL`
+  is often inherited from somewhere else) and any other shells with a
+  config file, adds the line, and checks dependencies.
 
 ## Known limitations (flagged deliberately, not hidden)
-- **Full-screen / TUI programs** (`vim`, `less`, `htop`, `top`, interactive
+- **Full-screen / TUI programs** (bash/zsh only) (`vim`, `less`, `htop`, `top`, interactive
   `ssh` sessions, password prompts that expect a real TTY) can behave oddly
   or render garbled, because `tee` turns the output stream into a pipe
   instead of a real TTY. This is a well-known tradeoff of the
@@ -195,11 +245,14 @@ stripping; `cmdcap list` numbering; asking for more commands than exist;
 empty lines and `cmdcap` itself not being recorded; no blank lines on
 screen; two shells not mixing; the tee flag not being exported; rotation;
 other `PROMPT_COMMAND` entries; an existing `DEBUG` trap being kept;
-`HISTCONTROL=ignorespace`; sourcing twice; `set -u`; and starship loaded
-before or after cmdcap. bash-preexec tests run when
+`HISTCONTROL=ignorespace`; sourcing twice; `set -u`; starship loaded
+before or after cmdcap; the clipboard override, OSC 52 fallback and
+print-if-all-else-fails; `cmdcap doctor`; and for fish, loading from
+`config.fish`, commands getting a real terminal, the wrapper variable not
+leaking, `exit` closing the session, and surviving a broken `script`. bash-preexec tests run when
 `CMDCAP_TEST_BASH_PREEXEC` points at a copy of it.
 
-Run on Linux with bash 5.3 and zsh, and with awk in strict POSIX mode
+Run on Linux with bash 5.3, zsh and fish 4, and with awk in strict POSIX mode
 (`gawk --posix`) as a stand-in for non-GNU awks. Not yet run: macOS
 (`pbcopy`, BSD awk), WSL (`clip.exe`), and bash older than 4.4.
 

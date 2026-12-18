@@ -21,16 +21,17 @@ python3 tests/run_tests.py
 
 ## Scope
 
-- Bash and zsh are both supported and should stay that way; a change that
-  only works in one needs a documented reason or a fallback for the other.
-- Keep it to a single sourced file plus clipboard auto-detection — avoid
-  adding a required dependency unless there's truly no portable way around
-  it.
+- bash, zsh and fish are all supported and should stay that way; a change
+  that only works in some needs a documented reason or a fallback.
+- `cmdcap.sh` holds the log parsing and clipboard code; `cmdcap.fish` calls
+  into it rather than duplicating it. Avoid adding a required dependency
+  unless there's truly no portable way around it.
 
 ## Reporting issues
 
 Please include:
-- Shell (`bash`/`zsh`) and version
+- The output of `cmdcap doctor`
+- Shell (`bash`/`zsh`/`fish`) and version
 - Terminal emulator
 - OS
 - What `cmdcap list 20` shows, if the issue is about which command/output
