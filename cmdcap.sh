@@ -18,39 +18,9 @@
 #     swallow them instead of printing them, but this isn't 100% universal
 #     across every terminal emulator; you may occasionally see a stray blip.
 
-# Only interactive shells. In a script there's no prompt to hook, and
-# redirecting the script's output through tee would just get in the way.
-case $- in
-    *i*) ;;
-    *) return 0 2>/dev/null || exit 0 ;;
-esac
-
 : "${CMDCAP_DIR:="$HOME/.cache/cmdcap"}"
 : "${CMDCAP_MAX_BLOCKS:=20}"
 : "${CMDCAP_MAX_LINES:=20000}"
-
-# One log per shell. A shared log meant two open terminals interleaved their
-# output and `cmdcap` in one could hand you the other one's command.
-# CMDCAP_LOG is deliberately not exported, so a nested shell gets its own.
-: "${CMDCAP_LOG:="$CMDCAP_DIR/session-$$.log"}"
-
-mkdir -p "$CMDCAP_DIR" 2>/dev/null
-touch "$CMDCAP_LOG" 2>/dev/null
-
-# Remove logs left behind by shells that have since exited.
-_cmdcap_prune() {
-    [ -n "${ZSH_VERSION:-}" ] && setopt localoptions nullglob
-    local f pid
-    for f in "$CMDCAP_DIR"/session-*.log; do
-        [ -e "$f" ] || continue
-        pid=${f##*/session-}
-        pid=${pid%.log}
-        case "$pid" in ''|*[!0-9]*) continue ;; esac
-        [ "$pid" = "$$" ] && continue
-        kill -0 "$pid" 2>/dev/null || rm -f "$f"
-    done
-}
-_cmdcap_prune
 
 # ---------------------------------------------------------------------------
 # Clipboard auto-detect
@@ -73,78 +43,18 @@ _cmdcap_clipboard_copy() {
     fi
 }
 
-# ---------------------------------------------------------------------------
-# Logging setup (idempotent — safe to source more than once)
-# ---------------------------------------------------------------------------
-# IMPORTANT: markers are written to the SAME redirected stdout as regular
-# command output (never a separate file descriptor). An earlier version of
-# this script wrote markers through a side-channel fd for a "cleaner" log,
-# but that introduced a real race: `tee` (reading asynchronously from a
-# process-substitution pipe) can lag behind a synchronous side-channel
-# write, so the end-of-command marker could land in the log *before* the
-# command's own output. Funneling everything through one fd guarantees the
-# order on disk matches the order things actually happened.
-#
-# The "already set up" flag is a plain shell variable, not exported: an
-# exported flag leaked into anything started from this shell (tmux, an IDE,
-# a new terminal window) and those shells then silently skipped capture.
-if [ -z "${_cmdcap_tee_active:-}" ]; then
-    exec > >(tee -a "$CMDCAP_LOG") 2>&1
-    _cmdcap_tee_active=1
-fi
-
-_cmdcap_id=${_cmdcap_id:-0}
-_cmdcap_open=0
-
-# Markers are wrapped in an OSC "set title" escape (ESC ] 0 ; ... BEL).
-# Terminals overwhelmingly treat unrecognized OSC payloads as "set the
-# window title" and don't print them into the scrollback — so in practice
-# they're near-invisible, at the cost of a momentary title flicker. This
-# isn't guaranteed on every terminal emulator (see docs/DESIGN.md).
-#
-# No newline after the marker: it used to print one, which showed up as a
-# blank line before and after every command. The parser below copes with
-# markers sitting in the middle of a line.
-_cmdcap_mark() {
-    printf '\033]0;%s\007' "$1"
-}
-
-# Make a command line safe to put inside a marker: escape backslashes and
-# newlines (decoded again by the parser) and drop ESC/BEL, which would end
-# the escape sequence early.
-_cmdcap_encode() {
-    local s=$1
-    s=${s//\\/\\\\}
-    s=${s//$'\n'/\\n}
-    s=${s//$'\a'/}
-    s=${s//$'\e'/}
-    REPLY=$s
-}
-
-# Called with the full command line, right before it runs.
-_cmdcap_start() {
-    local cmd=$1
-    # trim leading whitespace
-    cmd=${cmd#"${cmd%%[![:space:]]*}"}
-    case "$cmd" in
-        '') return ;;
-        cmdcap|cmdcap[[:space:]]*) return ;;
-    esac
-    _cmdcap_id=$((_cmdcap_id + 1))
-    _cmdcap_open=1
-    _cmdcap_encode "$cmd"
-    _cmdcap_mark "CMDCAP_START;${_cmdcap_id};${REPLY}"
-}
-
-_cmdcap_precmd() {
-    local ec=$?
-    _cmdcap_armed=${_cmdcap_arm_after_prompt:-0}
-    if [ "$_cmdcap_open" = 1 ]; then
-        _cmdcap_open=0
-        _cmdcap_mark "CMDCAP_END;${_cmdcap_id};${ec}"
-        _cmdcap_rotate
-    fi
-    return $ec
+# Remove logs left behind by shells that have since exited.
+_cmdcap_prune() {
+    [ -n "${ZSH_VERSION:-}" ] && setopt localoptions nullglob
+    local f pid
+    for f in "$CMDCAP_DIR"/session-*.log; do
+        [ -e "$f" ] || continue
+        pid=${f##*/session-}
+        pid=${pid%.log}
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        [ "$pid" = "$$" ] && continue
+        kill -0 "$pid" 2>/dev/null || rm -f "$f"
+    done
 }
 
 _cmdcap_rotate() {
@@ -168,110 +78,6 @@ _cmdcap_rotate() {
         fi
     fi
 }
-
-# ---------------------------------------------------------------------------
-# Hook into bash or zsh
-# ---------------------------------------------------------------------------
-# bash has no real "preexec". The DEBUG trap fires before *every simple
-# command* — so `a | b`, `a && b` and loop bodies each fire it, and so does
-# everything in PROMPT_COMMAND. Using it naively split pipelines into
-# separate captures and recorded other prompt hooks as commands.
-#
-# Instead, PS0 (expanded once, right after you press Enter and before the
-# line runs; bash 4.4+) arms a flag through an arithmetic side effect, and
-# the DEBUG trap only acts on the first command after that. The command text
-# comes from history, which holds the whole line as typed.
-_cmdcap_bash_debug() {
-    local ec=$?
-    if [ "${_cmdcap_armed:-0}" = 1 ]; then
-        _cmdcap_armed=0
-        if [ "$1" != _cmdcap_precmd ]; then
-            local h num line
-            h=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
-            h=${h#"${h%%[![:space:]]*}"}
-            num=${h%%[!0-9]*}
-            line=${h#"$num"}
-            line=${line#\*}
-            line=${line#"${line%%[![:space:]]*}"}
-            # If the history number didn't move, this line wasn't saved
-            # (HISTCONTROL=ignorespace, `set +o history`) and `history 1`
-            # is some older line. Keep it only if it plausibly is this one
-            # (ignoredups), otherwise fall back to $BASH_COMMAND.
-            if [ -z "$num" ] || { [ "$num" = "${_cmdcap_histnum:-}" ] && case "$line" in *"$1"*) false ;; *) true ;; esac; }; then
-                line=$1
-            fi
-            _cmdcap_histnum=$num
-            _cmdcap_start "$line"
-        fi
-    fi
-    return $ec
-}
-
-# $1 is the output of `trap -p DEBUG`, taken at the top level. Keeps any
-# existing DEBUG trap, running it after ours with $? preserved.
-_cmdcap_install_trap() {
-    PROMPT_COMMAND=${PROMPT_COMMAND/'; _cmdcap_install_trap "$(trap -p DEBUG)"'/}
-    local prev=
-    case "$1" in
-        *_cmdcap_bash_debug*) return ;;  # already ours
-        trap\ *)
-            eval "_cmdcap_trap_arg() { prev=\$2; }; _cmdcap_trap_arg ${1#trap }"
-            unset -f _cmdcap_trap_arg
-            ;;
-    esac
-    trap "_cmdcap_bash_debug \"\$BASH_COMMAND\"${prev:+; $prev}" DEBUG
-}
-
-if [ -n "${BASH_VERSION:-}" ]; then
-    _cmdcap_histnum=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
-    _cmdcap_histnum=${_cmdcap_histnum#"${_cmdcap_histnum%%[![:space:]]*}"}
-    _cmdcap_histnum=${_cmdcap_histnum%%[!0-9]*}
-
-    if [ -n "${bash_preexec_imported:-}${__bp_imported:-}" ]; then
-        # bash-preexec (used by atuin, starship, ...) owns the DEBUG trap;
-        # plug into its hook arrays instead of fighting over it.
-        case " ${preexec_functions[*]} " in
-            *" _cmdcap_start "*) ;;
-            *) preexec_functions+=(_cmdcap_start) ;;
-        esac
-        case " ${precmd_functions[*]} " in
-            *" _cmdcap_precmd "*) ;;
-            *) precmd_functions=(_cmdcap_precmd "${precmd_functions[@]}") ;;
-        esac
-    else
-        case "${PROMPT_COMMAND:-}" in
-            *_cmdcap_precmd*) ;; # already installed
-            *) PROMPT_COMMAND="_cmdcap_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}" ;;
-        esac
-
-        if [ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }; then
-            case "${PS0:-}" in
-                *_cmdcap_armed*) ;;
-                *) PS0='${_cmdcap_ps0[_cmdcap_armed=1]-}'"${PS0:-}" ;;
-            esac
-        else
-            # No PS0 before bash 4.4: arm at the end of our prompt hook
-            # instead. Hooks that run after ours in PROMPT_COMMAND may get
-            # recorded as commands there.
-            _cmdcap_arm_after_prompt=1
-            _cmdcap_armed=1
-        fi
-
-        # The DEBUG trap itself is installed at the first prompt rather than
-        # here: inside a sourced file bash hides the current DEBUG trap
-        # (`trap -p DEBUG` prints nothing), so we couldn't see - and would
-        # silently clobber - one that was already set. PROMPT_COMMAND runs at
-        # the top level, where it's visible. The step removes itself after.
-        case "$PROMPT_COMMAND" in
-            *_cmdcap_install_trap*) ;;
-            *) PROMPT_COMMAND=${PROMPT_COMMAND/_cmdcap_precmd/_cmdcap_precmd; _cmdcap_install_trap \"\$(trap -p DEBUG)\"} ;;
-        esac
-    fi
-elif [ -n "${ZSH_VERSION:-}" ]; then
-    autoload -Uz add-zsh-hook
-    add-zsh-hook preexec _cmdcap_start
-    add-zsh-hook precmd _cmdcap_precmd
-fi
 
 # ---------------------------------------------------------------------------
 # Public command: cmdcap [N | list [N] | help]
@@ -310,6 +116,7 @@ BEGIN {
 }
 {
     line = $0
+    sub("\r$", "", line)   # logs recorded through a pty (fish) have CRLF
     while (1) {
         ps = index(line, S)
         pe = index(line, E)
@@ -424,3 +231,221 @@ cmdcap() {
         *) echo "cmdcap: unknown argument '$1' (try 'cmdcap help')" >&2; return 1 ;;
     esac
 }
+
+# ---------------------------------------------------------------------------
+# Run as a program instead of being sourced:
+#   bash cmdcap.sh [N | list [N] | help | rotate | prune]
+# with CMDCAP_LOG pointing at a log. cmdcap.fish uses this so the parsing
+# and clipboard code only live in one place.
+# ---------------------------------------------------------------------------
+if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+    case "${1:-}" in
+        help|-h|--help) _cmdcap_help; exit ;;
+    esac
+    if [ -z "${CMDCAP_LOG:-}" ]; then
+        echo "cmdcap: CMDCAP_LOG isn't set (source this file from your shell's rc file instead)" >&2
+        exit 2
+    fi
+    case "${1:-}" in
+        rotate) _cmdcap_rotate ;;
+        prune) _cmdcap_prune ;;
+        *) cmdcap "$@" ;;
+    esac
+    exit
+fi
+
+# Only interactive shells. In a script there's no prompt to hook, and
+# redirecting the script's output through tee would just get in the way.
+case $- in
+    *i*) ;;
+    *) return 0 2>/dev/null || exit 0 ;;
+esac
+
+
+# One log per shell. A shared log meant two open terminals interleaved their
+# output and `cmdcap` in one could hand you the other one's command.
+# CMDCAP_LOG is deliberately not exported, so a nested shell gets its own.
+: "${CMDCAP_LOG:="$CMDCAP_DIR/session-$$.log"}"
+
+mkdir -p "$CMDCAP_DIR" 2>/dev/null
+touch "$CMDCAP_LOG" 2>/dev/null
+_cmdcap_prune
+
+# ---------------------------------------------------------------------------
+# Logging setup (idempotent — safe to source more than once)
+# ---------------------------------------------------------------------------
+# IMPORTANT: markers are written to the SAME redirected stdout as regular
+# command output (never a separate file descriptor). An earlier version of
+# this script wrote markers through a side-channel fd for a "cleaner" log,
+# but that introduced a real race: `tee` (reading asynchronously from a
+# process-substitution pipe) can lag behind a synchronous side-channel
+# write, so the end-of-command marker could land in the log *before* the
+# command's own output. Funneling everything through one fd guarantees the
+# order on disk matches the order things actually happened.
+#
+# The "already set up" flag is a plain shell variable, not exported: an
+# exported flag leaked into anything started from this shell (tmux, an IDE,
+# a new terminal window) and those shells then silently skipped capture.
+if [ -z "${_cmdcap_tee_active:-}" ]; then
+    exec > >(tee -a "$CMDCAP_LOG") 2>&1
+    _cmdcap_tee_active=1
+fi
+
+_cmdcap_id=${_cmdcap_id:-0}
+_cmdcap_open=0
+
+# Markers are wrapped in an OSC "set title" escape (ESC ] 0 ; ... BEL).
+# Terminals overwhelmingly treat unrecognized OSC payloads as "set the
+# window title" and don't print them into the scrollback — so in practice
+# they're near-invisible, at the cost of a momentary title flicker. This
+# isn't guaranteed on every terminal emulator (see docs/DESIGN.md).
+#
+# No newline after the marker: it used to print one, which showed up as a
+# blank line before and after every command. The parser below copes with
+# markers sitting in the middle of a line.
+_cmdcap_mark() {
+    printf '\033]0;%s\007' "$1"
+}
+
+# Make a command line safe to put inside a marker: escape backslashes and
+# newlines (decoded again by the parser) and drop ESC/BEL, which would end
+# the escape sequence early.
+_cmdcap_encode() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\a'/}
+    s=${s//$'\e'/}
+    REPLY=$s
+}
+
+# Called with the full command line, right before it runs.
+_cmdcap_start() {
+    local cmd=$1
+    # trim leading whitespace
+    cmd=${cmd#"${cmd%%[![:space:]]*}"}
+    case "$cmd" in
+        '') return ;;
+        cmdcap|cmdcap[[:space:]]*) return ;;
+    esac
+    _cmdcap_id=$((_cmdcap_id + 1))
+    _cmdcap_open=1
+    _cmdcap_encode "$cmd"
+    _cmdcap_mark "CMDCAP_START;${_cmdcap_id};${REPLY}"
+}
+
+_cmdcap_precmd() {
+    local ec=$?
+    _cmdcap_armed=${_cmdcap_arm_after_prompt:-0}
+    if [ "$_cmdcap_open" = 1 ]; then
+        _cmdcap_open=0
+        _cmdcap_mark "CMDCAP_END;${_cmdcap_id};${ec}"
+        _cmdcap_rotate
+    fi
+    return $ec
+}
+
+# ---------------------------------------------------------------------------
+# Hook into bash or zsh
+# ---------------------------------------------------------------------------
+# bash has no real "preexec". The DEBUG trap fires before *every simple
+# command* — so `a | b`, `a && b` and loop bodies each fire it, and so does
+# everything in PROMPT_COMMAND. Using it naively split pipelines into
+# separate captures and recorded other prompt hooks as commands.
+#
+# Instead, PS0 (expanded once, right after you press Enter and before the
+# line runs; bash 4.4+) arms a flag through an arithmetic side effect, and
+# the DEBUG trap only acts on the first command after that. The command text
+# comes from history, which holds the whole line as typed.
+_cmdcap_bash_debug() {
+    local ec=$?
+    if [ "${_cmdcap_armed:-0}" = 1 ]; then
+        _cmdcap_armed=0
+        if [ "$1" != _cmdcap_precmd ]; then
+            local h num line
+            h=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
+            h=${h#"${h%%[![:space:]]*}"}
+            num=${h%%[!0-9]*}
+            line=${h#"$num"}
+            line=${line#\*}
+            line=${line#"${line%%[![:space:]]*}"}
+            # If the history number didn't move, this line wasn't saved
+            # (HISTCONTROL=ignorespace, `set +o history`) and `history 1`
+            # is some older line. Keep it only if it plausibly is this one
+            # (ignoredups), otherwise fall back to $BASH_COMMAND.
+            if [ -z "$num" ] || { [ "$num" = "${_cmdcap_histnum:-}" ] && case "$line" in *"$1"*) false ;; *) true ;; esac; }; then
+                line=$1
+            fi
+            _cmdcap_histnum=$num
+            _cmdcap_start "$line"
+        fi
+    fi
+    return $ec
+}
+
+# $1 is the output of `trap -p DEBUG`, taken at the top level. Keeps any
+# existing DEBUG trap, running it after ours with $? preserved.
+_cmdcap_install_trap() {
+    PROMPT_COMMAND=${PROMPT_COMMAND/'; _cmdcap_install_trap "$(trap -p DEBUG)"'/}
+    local prev=
+    case "$1" in
+        *_cmdcap_bash_debug*) return ;;  # already ours
+        trap\ *)
+            eval "_cmdcap_trap_arg() { prev=\$2; }; _cmdcap_trap_arg ${1#trap }"
+            unset -f _cmdcap_trap_arg
+            ;;
+    esac
+    trap "_cmdcap_bash_debug \"\$BASH_COMMAND\"${prev:+; $prev}" DEBUG
+}
+
+if [ -n "${BASH_VERSION:-}" ]; then
+    _cmdcap_histnum=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
+    _cmdcap_histnum=${_cmdcap_histnum#"${_cmdcap_histnum%%[![:space:]]*}"}
+    _cmdcap_histnum=${_cmdcap_histnum%%[!0-9]*}
+
+    if [ -n "${bash_preexec_imported:-}${__bp_imported:-}" ]; then
+        # bash-preexec (used by atuin, starship, ...) owns the DEBUG trap;
+        # plug into its hook arrays instead of fighting over it.
+        case " ${preexec_functions[*]} " in
+            *" _cmdcap_start "*) ;;
+            *) preexec_functions+=(_cmdcap_start) ;;
+        esac
+        case " ${precmd_functions[*]} " in
+            *" _cmdcap_precmd "*) ;;
+            *) precmd_functions=(_cmdcap_precmd "${precmd_functions[@]}") ;;
+        esac
+    else
+        case "${PROMPT_COMMAND:-}" in
+            *_cmdcap_precmd*) ;; # already installed
+            *) PROMPT_COMMAND="_cmdcap_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}" ;;
+        esac
+
+        if [ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }; then
+            case "${PS0:-}" in
+                *_cmdcap_armed*) ;;
+                *) PS0='${_cmdcap_ps0[_cmdcap_armed=1]-}'"${PS0:-}" ;;
+            esac
+        else
+            # No PS0 before bash 4.4: arm at the end of our prompt hook
+            # instead. Hooks that run after ours in PROMPT_COMMAND may get
+            # recorded as commands there.
+            _cmdcap_arm_after_prompt=1
+            _cmdcap_armed=1
+        fi
+
+        # The DEBUG trap itself is installed at the first prompt rather than
+        # here: inside a sourced file bash hides the current DEBUG trap
+        # (`trap -p DEBUG` prints nothing), so we couldn't see - and would
+        # silently clobber - one that was already set. PROMPT_COMMAND runs at
+        # the top level, where it's visible. The step removes itself after.
+        case "$PROMPT_COMMAND" in
+            *_cmdcap_install_trap*) ;;
+            *) PROMPT_COMMAND=${PROMPT_COMMAND/_cmdcap_precmd/_cmdcap_precmd; _cmdcap_install_trap \"\$(trap -p DEBUG)\"} ;;
+        esac
+    fi
+elif [ -n "${ZSH_VERSION:-}" ]; then
+    autoload -Uz add-zsh-hook
+    add-zsh-hook preexec _cmdcap_start
+    add-zsh-hook precmd _cmdcap_precmd
+fi
+
