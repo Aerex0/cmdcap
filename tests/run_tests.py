@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive real interactive shells through a pty and check what cmdcap copies.
 
-Usage: python3 tests/run_tests.py [bash] [zsh]
+Usage: python3 tests/run_tests.py [bash] [zsh] [fish]
 
 Each test spawns a fresh interactive shell (no rc files) in a pty, sources
 cmdcap.sh, types commands at it, and checks what ends up on the "clipboard"
@@ -19,13 +19,15 @@ import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPT = b"@@READY@@ "
-OSC_RE = re.compile(rb"\x1b\][^\x07]*\x07")
-CSI_RE = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
-PROMPT_SP_RE = re.compile(rb"%? *\r \r")  # zsh's "missing newline" marker
+OSC_RE = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+CSI_RE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+ESC_RE = re.compile(rb"\x1b[=>78]")
+# zsh's and fish's "missing newline" markers
+PROMPT_SP_RE = re.compile(rb"(?:%|\xe2\x8f\x8e)? *\r(?:\xe2\x8f\x8e)? \r")
 
 
 class Shell:
-    def __init__(self, shell, tmp, rc="", env=None, after=""):
+    def __init__(self, shell, tmp, rc="", env=None, after="", from_config=False):
         self.shell = shell
         self.tmp = tmp
         self.clip = os.path.join(tmp, "clip")
@@ -44,12 +46,23 @@ class Shell:
             "CLIP_OUT": self.clip,
             "CMDCAP_DIR": os.path.join(tmp, "cache"),
             "PS1": PROMPT.decode(),
+            "DISPLAY": ":0",
         }
         e.update(env or {})
         argv = {
             "bash": ["bash", "--norc", "--noprofile", "-i"],
             "zsh": ["zsh", "-f", "-i"],
+            "fish": ["fish", "-i"],
         }[shell]
+        if shell == "fish":
+            cfg = os.path.join(tmp, "config", "fish")
+            os.makedirs(cfg, exist_ok=True)
+            with open(os.path.join(cfg, "config.fish"), "w") as f:
+                f.write("function fish_prompt; echo -n '%s'; end\n"
+                        "function fish_greeting; end\n" % PROMPT.decode())
+                if from_config:
+                    f.write("source '%s/cmdcap.fish'\n" % ROOT)
+            e["XDG_CONFIG_HOME"] = os.path.join(tmp, "config")
 
         pid, fd = pty.fork()
         if pid == 0:
@@ -63,7 +76,8 @@ class Shell:
         for line in rc.splitlines():
             if line.strip():
                 self.run(line)
-        self.run("source '%s/cmdcap.sh'" % ROOT)
+        if not from_config:
+            self.run("source '%s/cmdcap.%s'" % (ROOT, "fish" if shell == "fish" else "sh"))
         for line in after.splitlines():
             if line.strip():
                 self.run(line)
@@ -76,6 +90,10 @@ class Shell:
             except OSError:
                 return False
             self.buf += data
+            # fish asks the terminal to identify itself and waits for the
+            # answer; play terminal.
+            for _ in range(data.count(b"\x1b[0c") + data.count(b"\x1b[c")):
+                os.write(self.fd, b"\x1b[?62;22c")
             return bool(data)
         return False
 
@@ -92,12 +110,17 @@ class Shell:
         """Type a line, wait for the next prompt, return what was printed."""
         before = self.buf.count(PROMPT)
         start = len(self.buf)
-        os.write(self.fd, line.encode() + b"\n")
+        data = line.encode()
+        if self.shell == "fish" and data:
+            # paste it, so fish doesn't auto-close quotes and brackets
+            data = b"\x1b[200~" + data + b"\x1b[201~"
+        os.write(self.fd, data + b"\r")
         self.wait_prompts(before + 1)
         out = self.buf[start:]
         out = out[: out.rfind(PROMPT)]
         out = OSC_RE.sub(b"", out)
         out = CSI_RE.sub(b"", out)
+        out = ESC_RE.sub(b"", out)
         out = PROMPT_SP_RE.sub(b"", out)
         out = out.replace(b"\r", b"")
         # drop the echoed input line
@@ -171,8 +194,12 @@ def test_and_list_is_one_command(new):
 
 def test_compound_command(new):
     s = new()
-    s.run("for i in 1 2; do echo $i; done")
-    eq(s.copy()[0], "$ for i in 1 2; do echo $i; done\n1\n2\n")
+    if new.shell == "fish":
+        cmd = "for i in 1 2; echo $i; end"
+    else:
+        cmd = "for i in 1 2; do echo $i; done"
+    s.run(cmd)
+    eq(s.copy()[0], "$ %s\n1\n2\n" % cmd)
 
 
 def test_output_without_trailing_newline(new):
@@ -261,7 +288,7 @@ def test_separate_shells_dont_mix(new):
 
 def test_tee_flag_not_exported(new):
     s = new()
-    eq(s.run("env | grep -ci tee_active").strip(), "0")
+    eq(s.run("env | grep -ci 'tee_active\\|cmdcap_wrapped'").strip(), "0")
 
 
 def test_rotation_keeps_capturing(new):
@@ -305,13 +332,15 @@ test_bash_ignorespace.only = "bash"
 
 def test_sourcing_twice_is_harmless(new):
     s = new()
-    s.run("source '%s/cmdcap.sh'" % ROOT)
+    s.run("source '%s/cmdcap.%s'" % (ROOT, "fish" if new.shell == "fish" else "sh"))
     s.run("echo once")
     eq(s.copy()[0], "$ echo once\nonce\n")
     eq(s.copy("2")[0] is None or "source" in s.copy("2")[0], True)
 
 
 def test_nounset_shell(new):
+    if new.shell == "fish":
+        raise Skip("no set -u in fish")
     s = new(rc="set -u")
     out = s.run("echo ok")
     eq(out, "ok\n")
@@ -323,6 +352,58 @@ def test_bash_prompt_command_cleaned_up(new):
     s.run("true")
     eq(s.run("echo \"$PROMPT_COMMAND\""), "_cmdcap_precmd\n")
 test_bash_prompt_command_cleaned_up.only = "bash"
+
+
+def test_fish_commands_get_a_real_terminal(new):
+    s = new()
+    eq(s.run("test -t 1; and echo tty; or echo pipe"), "tty\n")
+test_fish_commands_get_a_real_terminal.only = "fish"
+
+
+def test_fish_loaded_from_config(new):
+    s = new(from_config=True)
+    s.run("echo hi | tr a-z A-Z")
+    eq(s.copy()[0], "$ echo hi | tr a-z A-Z\nHI\n")
+    os.write(s.fd, b"exit\r")
+    end = time.time() + 5
+    while time.time() < end:
+        if os.waitpid(s.pid, os.WNOHANG)[0]:
+            return
+        s._read(0.1)
+    raise AssertionError("shell still running after exit")
+test_fish_loaded_from_config.only = "fish"
+
+
+def test_fish_wrapper_var_not_inherited(new):
+    s = new(from_config=True)
+    eq(s.run("env | grep -c __CMDCAP_WRAPPER"), "0\n")
+test_fish_wrapper_var_not_inherited.only = "fish"
+
+
+def test_fish_survives_broken_script(new):
+    bindir = os.path.join(new.tmp, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    with open(os.path.join(bindir, "script"), "w") as f:
+        f.write("#!/bin/sh\nexit 1\n")
+    os.chmod(os.path.join(bindir, "script"), 0o755)
+    s = new()
+    if "couldn't start the capture session" not in s.buf.decode(errors="replace"):
+        raise AssertionError("expected a warning")
+    eq(s.run("echo still-here"), "still-here\n")
+test_fish_survives_broken_script.only = "fish"
+
+
+def test_fish_exit_closes_session(new):
+    s = new()
+    os.write(s.fd, b"exit\r")
+    end = time.time() + 5
+    while time.time() < end:
+        pid, _ = os.waitpid(s.pid, os.WNOHANG)
+        if pid:
+            return
+        s._read(0.1)
+    raise AssertionError("outer shell still running after exit")
+test_fish_exit_closes_session.only = "fish"
 
 
 # --- optional: other tools that hook the same places -----------------------
@@ -383,7 +464,7 @@ class Skip(Exception):
 
 
 def main():
-    shells = sys.argv[1:] or ["bash", "zsh"]
+    shells = sys.argv[1:] or ["bash", "zsh", "fish"]
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_")]
     failed = 0
     total = 0
@@ -398,10 +479,12 @@ def main():
             tmp = tempfile.mkdtemp(prefix="cmdcap-test-")
             shells_open = []
 
-            def new(rc="", env=None, after=""):
-                s = Shell(sh, tmp, rc=rc, env=env, after=after)
+            def new(rc="", env=None, after="", from_config=False):
+                s = Shell(sh, tmp, rc=rc, env=env, after=after, from_config=from_config)
                 shells_open.append(s)
                 return s
+            new.shell = sh
+            new.tmp = tmp
 
             try:
                 fn(new)

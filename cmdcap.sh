@@ -153,8 +153,21 @@ END {
         i = nb - n + 1
         o = out[i]
         if (!keep_ansi) {
-            gsub("\033\\[[0-9;?]*[ -/]*[@-~]", "", o)
-            gsub("\033\\][^\007]*\007", "", o)
+            gsub("\033\\[[0-?]*[ -/]*[@-~]", "", o)                # CSI: colors, cursor
+            gsub("\033\\][^\007\033]*(\007|\033\\\\)", "", o)   # OSC: titles etc.
+            gsub("\033[P_^][^\033]*\033\\\\", "", o)              # DCS/APC/PM
+            gsub("\033[()][0-9A-Za-z]", "", o)                    # charset select
+            gsub("\033[=>78]", "", o)                             # keypad, save/restore
+        }
+        # Carriage returns: keep what a terminal would end up showing on each
+        # line (progress bars, and the \r a pty puts before every \n).
+        nl = split(o, L, "\n")
+        o = ""
+        for (j = 1; j <= nl; j++) {
+            l = L[j]
+            sub("\r+$", "", l)
+            while ((k = index(l, "\r")) > 0) l = substr(l, k + 1)
+            o = o l (j < nl ? "\n" : "")
         }
         sub("\n$", "", o)
         print "$ " decode(cmd[i])
