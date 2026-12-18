@@ -32,7 +32,7 @@ fi
 
 {
     echo ""
-    echo "# cmdcap — https://github.com/<you>/cmdcap"
+    echo "# cmdcap — https://github.com/Aerex0/cmdcap"
     echo "$line"
 } >> "$rc_file"
 

@@ -11,9 +11,13 @@ that silently stopped logging) only showed up when the hooks ran under a
 genuine interactive shell loop — manually calling the internal `_cmdcap_*`
 functions in a script, or running commands non-interactively, hid both of
 them completely. If you're changing the hook mechanism, rotation, or marker
-format, test it by driving a real pty (a small Python `pty.spawn`/`os.fork`
-harness, or just manually in your own terminal across many commands),
-not just by calling the functions directly.
+format, test it by driving a real pty, not just by calling the functions
+directly. `tests/run_tests.py` does exactly that — run it before sending a
+PR, and add a test there for whatever you fixed:
+
+```bash
+python3 tests/run_tests.py
+```
 
 ## Scope
 

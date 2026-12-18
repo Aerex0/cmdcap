@@ -25,7 +25,7 @@ terminal required.
 ## Install
 
 ```bash
-git clone https://github.com/<you>/cmdcap.git ~/.cmdcap
+git clone https://github.com/Aerex0/cmdcap.git ~/.cmdcap
 echo 'source ~/.cmdcap/cmdcap.sh' >> ~/.bashrc   # or ~/.zshrc
 ```
 
@@ -53,16 +53,32 @@ install, e.g. `sudo apt install xclip`); `pbcopy` ships with macOS;
 | `cmdcap list 20`     | List the last 20 captured commands              |
 | `cmdcap help`        | Show usage                                      |
 
+The numbers in `cmdcap list` are the ones you pass to `cmdcap N` (1 is the
+newest), and commands that failed show their exit code:
+
+```
+$ cmdcap list
+  3  git status
+  2  npm test  [exit 1]
+  1  ls -la
+$ cmdcap 2
+cmdcap: copied command #2 ("npm test") and its output to clipboard.
+```
+
+Pipelines and `&&` chains count as one command, and color codes are
+stripped from what gets copied.
+
 ## How it works
 
-In short: your shell's debug/preexec hooks record each command's text, and
-`tee` duplicates your session's output into a small rolling log file (kept
-at `~/.cache/cmdcap/session.log`, capped and auto-trimmed) while still
+In short: your shell's preexec hook (in bash, `PS0` plus the `DEBUG` trap)
+records each command line, and `tee` duplicates your session's output into
+a small rolling log file (one per shell, at
+`~/.cache/cmdcap/session-<pid>.log`, capped and auto-trimmed) while still
 showing everything normally on screen. `cmdcap` slices the right block out
 of that log and pipes it to whichever clipboard tool it finds.
 
-Full details, the two real bugs this ran into while being built (and how
-they were caught and fixed), and the known limitations are written up in
+Full details, the bugs this ran into while being built (and how they were
+caught and fixed), and the known limitations are written up in
 [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## Known limitations
@@ -70,10 +86,16 @@ they were caught and fixed), and the known limitations are written up in
 - Full-screen/TUI programs (`vim`, `less`, `htop`, interactive `ssh`,
   password prompts) can render oddly while `cmdcap` is active — see
   `docs/DESIGN.md` for why, and the tradeoff behind it.
+- Because output goes through a pipe, programs that check for a terminal
+  (`ls`, `grep`, `git`, ...) usually turn their colors off, and some
+  (Python, for one) buffer output until they finish.
 - Only captures interactive shells that source `cmdcap.sh` — not
   non-interactive scripts.
-- Tested end-to-end on bash; the zsh hook path uses the same mechanism
-  (`add-zsh-hook`) but hasn't been run end-to-end yet — issues/PRs welcome.
+- Tested end-to-end on Linux with bash 5.3 and zsh, alongside starship.
+  The macOS (`pbcopy`) and WSL (`clip.exe`) clipboard paths, and bash older
+  than 4.4, haven't been run yet — issues/PRs welcome.
+- Load cmdcap *after* bash-preexec (atuin and others use it), so it can
+  plug into bash-preexec's hooks.
 
 ## Configuration
 
@@ -81,9 +103,21 @@ Environment variables (set before sourcing `cmdcap.sh`):
 
 | Variable              | Default                        | Meaning                         |
 |------------------------|---------------------------------|----------------------------------|
-| `CMDCAP_DIR`           | `~/.cache/cmdcap`               | Where the log file lives         |
+| `CMDCAP_DIR`           | `~/.cache/cmdcap`               | Where the log files live         |
 | `CMDCAP_MAX_BLOCKS`    | `20`                             | Commands kept after rotation     |
 | `CMDCAP_MAX_LINES`     | `20000`                         | Log size (lines) that triggers rotation |
+| `CMDCAP_KEEP_ANSI`     | `0`                              | Set to `1` to keep color codes in copied output |
+
+## Tests
+
+```bash
+python3 tests/run_tests.py          # bash and zsh
+python3 tests/run_tests.py bash     # just one
+```
+
+The tests start real interactive shells in a pseudo-terminal and check
+what lands on a fake clipboard. To also test alongside bash-preexec, set
+`CMDCAP_TEST_BASH_PREEXEC=/path/to/bash-preexec.sh`.
 
 ## Contributing
 
